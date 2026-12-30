@@ -1,0 +1,20 @@
+# Exclude all copyrighted game files & assets (bring your own copy)
+Data/
+*.iso
+*.bin
+*.cue
+*.zip
+*.7z
+*.rar
+
+# Exclude downloaded third-party wrapper binaries (fetched via setup_wrappers.ps1)
+Wrappers/
+
+# Exclude local build outputs, batch wrappers, and user settings
+*.exe
+*.dll
+*.bat
+*.url
+ReadMe.txt
+launcher_settings.ini
+*.log
