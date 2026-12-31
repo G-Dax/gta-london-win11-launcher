@@ -5,18 +5,21 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Grand Theft Auto: London Launcher")]
-[assembly: AssemblyDescription("Windows 10/11 Launcher & Compatibility Manager for GTA: London 1969, London 1961, and GTA (1997)")]
+[assembly: AssemblyDescription("Windows 10/11 Launcher, Importer & Compatibility Manager for GTA: London 1969, London 1961, and GTA (1997)")]
 [assembly: AssemblyProduct("GTA London Launcher")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace GTALondonLauncher
 {
@@ -28,12 +31,12 @@ namespace GTALondonLauncher
 
     internal class LauncherConfig
     {
-        public int WrapperMode;   // 0=cnc-ddraw (Recommended), 1=DDrawCompat, 2=Windows Native
-        public int DisplayMode;   // 0=Fullscreen 4:3, 1=Borderless 4:3, 2=Windowed, 3=Fullscreen Stretched
-        public int RendererMode;  // 0=auto, 1=opengl, 2=direct3d9, 3=gdi
-        public bool VsSync;       // false = lowest input lag
+        public int WrapperMode;         // 0=cnc-ddraw (Recommended), 1=DDrawCompat, 2=Windows Native
+        public int DisplayMode;         // 0=Fullscreen 4:3, 1=Borderless 4:3, 2=Windowed, 3=Fullscreen Stretched
+        public int RendererMode;        // 0=auto, 1=opengl, 2=direct3d9, 3=gdi
+        public bool VsSync;             // false = lowest input lag
         public bool SingleCoreAffinity; // false = recommended for GTA 1 / London
-        public int Language;      // 0=English, 1=French, 2=German, 3=Italian
+        public int Language;            // 0=English, 1=French, 2=German, 3=Italian
 
         public LauncherConfig()
         {
@@ -55,6 +58,7 @@ namespace GTALondonLauncher
             try
             {
                 string[] lines = File.ReadAllLines(iniPath);
+                bool hasWrapperKey = false;
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i].Trim();
@@ -74,6 +78,7 @@ namespace GTALondonLauncher
                     if (k == "WrapperMode" && int.TryParse(v, out intVal) && intVal >= 0 && intVal <= 2)
                     {
                         cfg.WrapperMode = intVal;
+                        hasWrapperKey = true;
                     }
                     else if (k == "DisplayMode" && int.TryParse(v, out intVal) && intVal >= 0 && intVal <= 3)
                     {
@@ -89,22 +94,11 @@ namespace GTALondonLauncher
                     }
                     else if (k == "SingleCoreAffinity" && bool.TryParse(v, out boolVal))
                     {
-                        // Migrate cleanly: ignore old v1.0 ini that lacked WrapperMode.
                         cfg.SingleCoreAffinity = boolVal;
                     }
                     else if (k == "Language" && int.TryParse(v, out intVal) && intVal >= 0 && intVal <= 3)
                     {
                         cfg.Language = intVal;
-                    }
-                }
-                // If upgrading from v1.0 settings file (no WrapperMode key present), reset affinity to optimal false.
-                bool hasWrapperKey = false;
-                for (int i = 0; i < lines.Length; i++)
-                {
-                    if (lines[i].Trim().StartsWith("WrapperMode="))
-                    {
-                        hasWrapperKey = true;
-                        break;
                     }
                 }
                 if (!hasWrapperKey)
@@ -124,7 +118,7 @@ namespace GTALondonLauncher
             try
             {
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("# GTA London Launcher Settings (v1.1)");
+                sb.AppendLine("# GTA London Launcher Settings (v1.2)");
                 sb.AppendLine("WrapperMode=" + WrapperMode);
                 sb.AppendLine("DisplayMode=" + DisplayMode);
                 sb.AppendLine("RendererMode=" + RendererMode);
@@ -139,6 +133,390 @@ namespace GTALondonLauncher
         }
     }
 
+    internal static class GameImporter
+    {
+        private static readonly string[] KnownExes = new string[] { "gta_uk.exe", "gta_61.exe", "gtawin.exe" };
+        private static readonly string[] ProtectedNames = new string[] { "ddraw.dll", "ddraw.ini", "winmm.dll", "winmm.ini", "cnc-ddraw config.exe" };
+
+        private static bool IsKnownGameExe(string fileName)
+        {
+            for (int i = 0; i < KnownExes.Length; i++)
+            {
+                if (string.Equals(fileName, KnownExes[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsProtectedWrapperFile(string relDestPath)
+        {
+            string lower = relDestPath.Replace('/', '\\').ToLowerInvariant();
+            if (lower.StartsWith(@"gtawin\music\") || lower.StartsWith(@"gtawin\shaders\"))
+            {
+                return true;
+            }
+            if (lower.StartsWith(@"gtawin\"))
+            {
+                string fileName = Path.GetFileName(lower);
+                for (int i = 0; i < ProtectedNames.Length; i++)
+                {
+                    if (string.Equals(fileName, ProtectedNames[i], StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static string EnsureSafeTargetPath(string rootDir, string relativePath)
+        {
+            string fullRoot = Path.GetFullPath(rootDir);
+            if (!fullRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            {
+                fullRoot += Path.DirectorySeparatorChar;
+            }
+            string cleaned = relativePath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+            string candidate = Path.GetFullPath(Path.Combine(fullRoot, cleaned));
+            if (!candidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Blocked unsafe path outside target directory: " + relativePath);
+            }
+            return candidate;
+        }
+
+        public static int ImportFromZip(string zipPath, string destBaseDir, Action<int, int, string> onProgress)
+        {
+            if (!File.Exists(zipPath))
+            {
+                throw new FileNotFoundException("ZIP archive not found.", zipPath);
+            }
+
+            string destDataDir = Path.Combine(destBaseDir, "Data");
+            Directory.CreateDirectory(destDataDir);
+
+            using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+            {
+                // Detect layout inside archive
+                string dataPrefix = null;   // e.g. "ArchiveRoot/Game Files/Data/"
+                string parentPrefix = null; // e.g. "ArchiveRoot/" where "gtawin/" lives directly under it
+                string flatPrefix = null;   // e.g. "ArchiveRoot/" where gta_uk.exe lives directly
+
+                for (int i = 0; i < archive.Entries.Count; i++)
+                {
+                    ZipArchiveEntry entry = archive.Entries[i];
+                    if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                    {
+                        continue;
+                    }
+                    string norm = entry.FullName.Replace('\\', '/');
+                    string fileName = Path.GetFileName(norm);
+                    if (!IsKnownGameExe(fileName))
+                    {
+                        continue;
+                    }
+
+                    string lower = norm.ToLowerInvariant();
+                    int idxDataGtawin = lower.IndexOf("/data/gtawin/");
+                    if (idxDataGtawin >= 0)
+                    {
+                        dataPrefix = norm.Substring(0, idxDataGtawin + "/data/".Length);
+                        break;
+                    }
+                    if (lower.StartsWith("data/gtawin/"))
+                    {
+                        dataPrefix = norm.Substring(0, "data/".Length);
+                        break;
+                    }
+
+                    int idxGtawin = lower.IndexOf("/gtawin/");
+                    if (idxGtawin >= 0 && parentPrefix == null)
+                    {
+                        parentPrefix = norm.Substring(0, idxGtawin + 1);
+                    }
+                    else if (lower.StartsWith("gtawin/") && parentPrefix == null)
+                    {
+                        parentPrefix = "";
+                    }
+                    else if (flatPrefix == null)
+                    {
+                        int lastSlash = norm.LastIndexOf('/');
+                        flatPrefix = lastSlash >= 0 ? norm.Substring(0, lastSlash + 1) : "";
+                    }
+                }
+
+                if (dataPrefix == null && parentPrefix == null && flatPrefix == null)
+                {
+                    throw new InvalidOperationException(
+                        "No GTA / GTA London Windows executables (gta_uk.exe, GTA_61.exe, or gtawin.exe) were found inside this ZIP archive.");
+                }
+
+                List<KeyValuePair<ZipArchiveEntry, string>> plan = new List<KeyValuePair<ZipArchiveEntry, string>>();
+                for (int i = 0; i < archive.Entries.Count; i++)
+                {
+                    ZipArchiveEntry entry = archive.Entries[i];
+                    if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                    {
+                        continue;
+                    }
+                    string norm = entry.FullName.Replace('\\', '/');
+                    string relInData = null;
+
+                    if (dataPrefix != null)
+                    {
+                        if (norm.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            relInData = norm.Substring(dataPrefix.Length);
+                        }
+                    }
+                    else if (parentPrefix != null)
+                    {
+                        if (norm.StartsWith(parentPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            relInData = norm.Substring(parentPrefix.Length);
+                        }
+                    }
+                    else if (flatPrefix != null)
+                    {
+                        if (norm.StartsWith(flatPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string tail = norm.Substring(flatPrefix.Length);
+                            string tailLower = tail.ToLowerInvariant();
+                            if (tailLower.StartsWith("gtadata/") || tailLower.StartsWith("gtawin/") || tailLower.StartsWith("gtados/"))
+                            {
+                                relInData = tail;
+                            }
+                            else
+                            {
+                                relInData = "gtawin/" + tail;
+                            }
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(relInData))
+                    {
+                        continue;
+                    }
+                    if (IsProtectedWrapperFile(relInData))
+                    {
+                        continue;
+                    }
+                    plan.Add(new KeyValuePair<ZipArchiveEntry, string>(entry, relInData));
+                }
+
+                int total = plan.Count;
+                for (int i = 0; i < total; i++)
+                {
+                    ZipArchiveEntry entry = plan[i].Key;
+                    string relInData = plan[i].Value;
+                    string targetPath = EnsureSafeTargetPath(destDataDir, relInData);
+                    string dir = Path.GetDirectoryName(targetPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                    entry.ExtractToFile(targetPath, true);
+                    if (onProgress != null && (i % 8 == 0 || i == total - 1))
+                    {
+                        onProgress(i + 1, total, "Extracting " + (i + 1) + " / " + total + " files...");
+                    }
+                }
+                return total;
+            }
+        }
+
+        public static int ImportFromFolder(string sourceDir, string destBaseDir, Action<int, int, string> onProgress)
+        {
+            if (!Directory.Exists(sourceDir))
+            {
+                throw new DirectoryNotFoundException("Selected folder does not exist.");
+            }
+
+            string destDataDir = Path.GetFullPath(Path.Combine(destBaseDir, "Data"));
+            string fullSrc = Path.GetFullPath(sourceDir);
+            string destPrefix = destDataDir.EndsWith(Path.DirectorySeparatorChar.ToString()) ? destDataDir : destDataDir + Path.DirectorySeparatorChar;
+            if (string.Equals(fullSrc, destDataDir, StringComparison.OrdinalIgnoreCase) ||
+                fullSrc.StartsWith(destPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Selected folder is already inside the launcher's Data folder.");
+            }
+
+            string[] allFiles = Directory.GetFiles(fullSrc, "*", SearchOption.AllDirectories);
+            string dataRoot = null;
+            string flatExeDir = null;
+
+            for (int i = 0; i < allFiles.Length; i++)
+            {
+                string f = allFiles[i];
+                string fileName = Path.GetFileName(f);
+                if (!IsKnownGameExe(fileName))
+                {
+                    continue;
+                }
+                string parentDir = Path.GetDirectoryName(f);
+                string parentName = Path.GetFileName(parentDir);
+                if (string.Equals(parentName, "gtawin", StringComparison.OrdinalIgnoreCase))
+                {
+                    dataRoot = Path.GetDirectoryName(parentDir);
+                    break;
+                }
+                if (flatExeDir == null)
+                {
+                    flatExeDir = parentDir;
+                }
+            }
+
+            if (dataRoot == null && flatExeDir == null)
+            {
+                throw new InvalidOperationException(
+                    "No GTA / GTA London Windows executables (gta_uk.exe, GTA_61.exe, or gtawin.exe) were found inside the selected folder.");
+            }
+
+            Directory.CreateDirectory(destDataDir);
+            List<KeyValuePair<string, string>> plan = new List<KeyValuePair<string, string>>();
+
+            if (dataRoot != null)
+            {
+                string rootWithSep = dataRoot.EndsWith(Path.DirectorySeparatorChar.ToString()) ? dataRoot : dataRoot + Path.DirectorySeparatorChar;
+                string[] srcFiles = Directory.GetFiles(dataRoot, "*", SearchOption.AllDirectories);
+                for (int i = 0; i < srcFiles.Length; i++)
+                {
+                    string rel = srcFiles[i].Substring(rootWithSep.Length);
+                    if (!IsProtectedWrapperFile(rel))
+                    {
+                        plan.Add(new KeyValuePair<string, string>(srcFiles[i], rel));
+                    }
+                }
+            }
+            else
+            {
+                string rootWithSep = flatExeDir.EndsWith(Path.DirectorySeparatorChar.ToString()) ? flatExeDir : flatExeDir + Path.DirectorySeparatorChar;
+                string[] srcFiles = Directory.GetFiles(flatExeDir, "*", SearchOption.AllDirectories);
+                for (int i = 0; i < srcFiles.Length; i++)
+                {
+                    string rel = srcFiles[i].Substring(rootWithSep.Length);
+                    string lower = rel.Replace('/', '\\').ToLowerInvariant();
+                    string mapped = (lower.StartsWith(@"gtadata\") || lower.StartsWith(@"gtawin\") || lower.StartsWith(@"gtados\"))
+                        ? rel
+                        : Path.Combine("gtawin", rel);
+                    if (!IsProtectedWrapperFile(mapped))
+                    {
+                        plan.Add(new KeyValuePair<string, string>(srcFiles[i], mapped));
+                    }
+                }
+            }
+
+            int total = plan.Count;
+            for (int i = 0; i < total; i++)
+            {
+                string srcPath = plan[i].Key;
+                string targetPath = EnsureSafeTargetPath(destDataDir, plan[i].Value);
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                File.Copy(srcPath, targetPath, true);
+                if (onProgress != null && (i % 8 == 0 || i == total - 1))
+                {
+                    onProgress(i + 1, total, "Copying " + (i + 1) + " / " + total + " files...");
+                }
+            }
+            return total;
+        }
+
+        public static void DownloadAllWrappers(string destBaseDir, Action<int, int, string> onProgress)
+        {
+            // Enable TLS 1.2 (3072) for GitHub HTTPS downloads on .NET Framework 4.x
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+
+            string wrapRoot = Path.Combine(destBaseDir, "Wrappers");
+            string dlDir = Path.Combine(wrapRoot, "_downloads");
+            Directory.CreateDirectory(dlDir);
+
+            string[,] packages = new string[,]
+            {
+                { "cnc-ddraw",   "https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip",                 "cnc-ddraw.zip" },
+                { "DDrawCompat", "https://github.com/narzoul/DDrawCompat/releases/download/v0.7.2/DDrawCompat-v0.7.2.zip",            "DDrawCompat-v0.7.2.zip" },
+                { "ogg-winmm",   "https://github.com/ayuanx/ogg-winmm/releases/download/v2025.01.16/ogg-winmm_binary.zip",            "ogg-winmm_binary.zip" }
+            };
+
+            try
+            {
+                int count = packages.GetLength(0);
+                for (int i = 0; i < count; i++)
+                {
+                    string name = packages[i, 0];
+                    string url = packages[i, 1];
+                    string zipName = packages[i, 2];
+                    string zipPath = Path.Combine(dlDir, zipName);
+                    string outDir = Path.Combine(wrapRoot, name);
+
+                    if (onProgress != null)
+                    {
+                        onProgress(i * 2, count * 2, "Downloading " + name + " from GitHub...");
+                    }
+
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "GTALondonWin11Launcher/1.2");
+                        wc.DownloadFile(url, zipPath);
+                    }
+
+                    if (onProgress != null)
+                    {
+                        onProgress(i * 2 + 1, count * 2, "Extracting " + name + "...");
+                    }
+
+                    if (Directory.Exists(outDir))
+                    {
+                        Directory.Delete(outDir, true);
+                    }
+                    Directory.CreateDirectory(outDir);
+
+                    using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+                    {
+                        for (int j = 0; j < archive.Entries.Count; j++)
+                        {
+                            ZipArchiveEntry entry = archive.Entries[j];
+                            if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                            {
+                                continue;
+                            }
+                            string targetPath = EnsureSafeTargetPath(outDir, entry.FullName);
+                            string dir = Path.GetDirectoryName(targetPath);
+                            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                            {
+                                Directory.CreateDirectory(dir);
+                            }
+                            entry.ExtractToFile(targetPath, true);
+                        }
+                    }
+                }
+
+                if (onProgress != null)
+                {
+                    onProgress(count * 2, count * 2, "All wrappers installed into Wrappers\\.");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(dlDir))
+                    {
+                        Directory.Delete(dlDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
     internal static class GameSetup
     {
         private const string VirtualStoreBase = @"Software\Classes\VirtualStore\MACHINE\SOFTWARE\WOW6432Node\DMA Design\Grand Theft Auto";
@@ -148,16 +526,8 @@ namespace GTALondonLauncher
 
         private static readonly int[] DefaultControls = new int[]
         {
-            0x000000cb, // Control 0: Left
-            0x000000cd, // Control 1: Right
-            0x000000c8, // Control 2: Up
-            0x000000d0, // Control 3: Down
-            0x00000039, // Control 4: Space (Handbrake/Jump)
-            0x0000001c, // Control 5: Enter (Enter/Exit Vehicle)
-            0x0000001d, // Control 6: Left Ctrl (Fire)
-            0x0000002d, // Control 7: X (Next Weapon)
-            0x0000002c, // Control 8: Z (Previous Weapon)
-            0x0000000f  // Control 9: Tab (Special / Horn)
+            0x000000cb, 0x000000cd, 0x000000c8, 0x000000d0, 0x00000039,
+            0x0000001c, 0x0000001d, 0x0000002d, 0x0000002c, 0x0000000f
         };
 
         public static bool IsAdministrator()
@@ -210,19 +580,16 @@ namespace GTALondonLauncher
             }
         }
 
-        public static bool IsVirtualStoreRegistryConfigured()
+        public static bool AreWrappersInstalled(string baseDir)
         {
-            try
-            {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(VirtualStoreBase, false))
-                {
-                    return key != null && key.GetValue("Installed") != null;
-                }
-            }
-            catch
-            {
-                return false;
-            }
+            return File.Exists(Path.Combine(baseDir, "Wrappers", "cnc-ddraw", "ddraw.dll"));
+        }
+
+        public static bool AreGameFilesPresent(string gtawinDir)
+        {
+            return File.Exists(Path.Combine(gtawinDir, "gta_uk.exe"))
+                || File.Exists(Path.Combine(gtawinDir, "GTA_61.exe"))
+                || File.Exists(Path.Combine(gtawinDir, "gtawin.exe"));
         }
 
         public static int ReadSavedLanguage(int fallback)
@@ -366,6 +733,11 @@ namespace GTALondonLauncher
 
         public static string ApplyGraphicsWrapper(string baseDir, string gtawinDir, LauncherConfig cfg)
         {
+            if (!Directory.Exists(gtawinDir))
+            {
+                return "Import your GTA game files first (Data\\gtawin not found yet)";
+            }
+
             string wrappersDir = Path.Combine(baseDir, "Wrappers");
             string dstDdraw = Path.Combine(gtawinDir, "ddraw.dll");
             string dstIni = Path.Combine(gtawinDir, "ddraw.ini");
@@ -373,7 +745,6 @@ namespace GTALondonLauncher
 
             if (cfg.WrapperMode == 0)
             {
-                // cnc-ddraw
                 string cncDir = Path.Combine(wrappersDir, "cnc-ddraw");
                 string srcDll = Path.Combine(cncDir, "ddraw.dll");
                 string srcIni = Path.Combine(cncDir, "ddraw.ini");
@@ -381,7 +752,7 @@ namespace GTALondonLauncher
 
                 if (!File.Exists(srcDll))
                 {
-                    return "cnc-ddraw missing in Wrappers\\cnc-ddraw";
+                    return "Wrappers not downloaded yet — click 'Download Wrappers'";
                 }
 
                 CopyFileIfDifferent(srcDll, dstDdraw);
@@ -406,11 +777,10 @@ namespace GTALondonLauncher
             }
             else if (cfg.WrapperMode == 1)
             {
-                // DDrawCompat
                 string ddcDll = Path.Combine(wrappersDir, "DDrawCompat", "ddraw.dll");
                 if (!File.Exists(ddcDll))
                 {
-                    return "DDrawCompat missing in Wrappers\\DDrawCompat";
+                    return "DDrawCompat not downloaded yet — click 'Download Wrappers'";
                 }
                 CopyFileIfDifferent(ddcDll, dstDdraw);
                 ApplyCompatLayers(gtawinDir, false);
@@ -418,7 +788,6 @@ namespace GTALondonLauncher
             }
             else
             {
-                // Windows Native (remove wrapper ddraw.dll)
                 if (File.Exists(dstDdraw))
                 {
                     try { File.Delete(dstDdraw); } catch { }
@@ -493,49 +862,17 @@ namespace GTALondonLauncher
 
                 if (section == "[ddraw]")
                 {
-                    if (trimmed.StartsWith("fullscreen="))
-                    {
-                        output.Add("fullscreen=" + (fullscreen ? "true" : "false"));
-                        continue;
-                    }
-                    if (trimmed.StartsWith("windowed="))
-                    {
-                        output.Add("windowed=" + (windowed ? "true" : "false"));
-                        continue;
-                    }
-                    if (trimmed.StartsWith("maintas="))
-                    {
-                        output.Add("maintas=" + (maintas ? "true" : "false"));
-                        continue;
-                    }
-                    if (trimmed.StartsWith("renderer="))
-                    {
-                        output.Add("renderer=" + renderer);
-                        continue;
-                    }
-                    if (trimmed.StartsWith("vsync="))
-                    {
-                        output.Add("vsync=" + (cfg.VsSync ? "true" : "false"));
-                        continue;
-                    }
-                    if (trimmed.StartsWith("singlecpu="))
-                    {
-                        output.Add("singlecpu=" + (cfg.SingleCoreAffinity ? "true" : "false"));
-                        continue;
-                    }
-                    if (trimmed.StartsWith("no_compat_warning="))
-                    {
-                        output.Add("no_compat_warning=true");
-                        continue;
-                    }
+                    if (trimmed.StartsWith("fullscreen=")) { output.Add("fullscreen=" + (fullscreen ? "true" : "false")); continue; }
+                    if (trimmed.StartsWith("windowed=")) { output.Add("windowed=" + (windowed ? "true" : "false")); continue; }
+                    if (trimmed.StartsWith("maintas=")) { output.Add("maintas=" + (maintas ? "true" : "false")); continue; }
+                    if (trimmed.StartsWith("renderer=")) { output.Add("renderer=" + renderer); continue; }
+                    if (trimmed.StartsWith("vsync=")) { output.Add("vsync=" + (cfg.VsSync ? "true" : "false")); continue; }
+                    if (trimmed.StartsWith("singlecpu=")) { output.Add("singlecpu=" + (cfg.SingleCoreAffinity ? "true" : "false")); continue; }
+                    if (trimmed.StartsWith("no_compat_warning=")) { output.Add("no_compat_warning=true"); continue; }
                 }
                 else if (section == "[gta_uk]" || section == "[gta_61]" || section == "[grand theft auto]" || section == "[gtawin]")
                 {
-                    if (trimmed.StartsWith("singlecpu="))
-                    {
-                        output.Add("singlecpu=" + (cfg.SingleCoreAffinity ? "true" : "false"));
-                        continue;
-                    }
+                    if (trimmed.StartsWith("singlecpu=")) { output.Add("singlecpu=" + (cfg.SingleCoreAffinity ? "true" : "false")); continue; }
                 }
 
                 output.Add(line);
@@ -571,7 +908,6 @@ namespace GTALondonLauncher
                     }
                     else
                     {
-                        // Clear conflicting shims so cnc-ddraw / DDrawCompat can hook DirectDraw cleanly at full speed.
                         if (key.GetValue(fullPath) != null)
                         {
                             key.DeleteValue(fullPath, false);
@@ -586,6 +922,11 @@ namespace GTALondonLauncher
 
         public static int SyncMusicWrapper(string baseDir, string gtawinDir)
         {
+            if (!Directory.Exists(gtawinDir))
+            {
+                return 0;
+            }
+
             string musicDir = Path.Combine(gtawinDir, "Music");
             if (!Directory.Exists(musicDir))
             {
@@ -624,7 +965,6 @@ namespace GTALondonLauncher
             }
             else
             {
-                // Keep winmm.dll out of gtawin when no .ogg tracks exist so native Windows audio is untouched.
                 if (File.Exists(dstWinmm))
                 {
                     try { File.Delete(dstWinmm); } catch { }
@@ -690,6 +1030,11 @@ namespace GTALondonLauncher
         private readonly LauncherConfig _config;
         private readonly List<GameEntry> _entries;
 
+        private Panel _cardsHost;
+        private Button _btnImportZip;
+        private Button _btnImportFolder;
+        private Button _btnDownloadWrappers;
+
         private ComboBox _cmbWrapper;
         private ComboBox _cmbDisplay;
         private ComboBox _cmbRenderer;
@@ -701,9 +1046,12 @@ namespace GTALondonLauncher
         private Label _lblDirectPlayStatus;
         private Label _lblMusicStatus;
         private Label _lblFooterStatus;
+        private ProgressBar _progressBar;
         private Button _btnAdminSetup;
         private Button _btnCncConfig;
+
         private bool _loadingUi;
+        private bool _busy;
 
         // Palette
         private static readonly Color BgDark = Color.FromArgb(20, 22, 27);
@@ -718,6 +1066,8 @@ namespace GTALondonLauncher
         private static readonly Color StatusOk = Color.FromArgb(88, 206, 132);
         private static readonly Color StatusWarn = Color.FromArgb(240, 180, 60);
         private static readonly Color StatusErr = Color.FromArgb(232, 92, 92);
+        private static readonly Color AccentAmber = Color.FromArgb(182, 114, 24);
+        private static readonly Color AccentNeutral = Color.FromArgb(46, 52, 64);
 
         public LauncherForm(string baseDir)
         {
@@ -766,14 +1116,14 @@ namespace GTALondonLauncher
 
         private void InitializeWindow()
         {
-            Text = "Grand Theft Auto: London — Windows 11 Launcher";
+            Text = "Grand Theft Auto: London — Windows 11 Launcher v1.2";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             BackColor = BgDark;
             ForeColor = TextPrimary;
             Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
-            ClientSize = new Size(760, 720);
+            ClientSize = new Size(760, 774);
             DoubleBuffered = true;
 
             try
@@ -852,17 +1202,52 @@ namespace GTALondonLauncher
             lblLaunchHeader.Location = new Point(24, 100);
             Controls.Add(lblLaunchHeader);
 
-            // Game Cards
-            int y = 122;
-            for (int i = 0; i < _entries.Count; i++)
+            // Dynamic Game Cards Host
+            _cardsHost = new Panel();
+            _cardsHost.Location = new Point(24, 122);
+            _cardsHost.Size = new Size(712, 256);
+            _cardsHost.BackColor = BgDark;
+            Controls.Add(_cardsHost);
+            RebuildGameCards();
+
+            // 1-Click Quick Setup Bar (Import Game Files & Download Wrappers)
+            Panel quickSetup = new Panel();
+            quickSetup.Location = new Point(24, 386);
+            quickSetup.Size = new Size(712, 46);
+            quickSetup.BackColor = CardBg;
+            quickSetup.Paint += delegate(object s, PaintEventArgs e)
             {
-                Panel card = CreateGameCard(_entries[i], y);
-                Controls.Add(card);
-                y += 66;
-            }
+                using (Pen p = new Pen(BorderSubtle))
+                {
+                    e.Graphics.DrawRectangle(p, 0, 0, quickSetup.Width - 1, quickSetup.Height - 1);
+                }
+            };
+
+            Label lblQuick = new Label();
+            lblQuick.UseMnemonic = false;
+            lblQuick.Text = "GAME SETUP:";
+            lblQuick.Font = new Font("Segoe UI", 8.5F, FontStyle.Bold);
+            lblQuick.ForeColor = GoldAccent;
+            lblQuick.AutoSize = true;
+            lblQuick.Location = new Point(14, 15);
+            quickSetup.Controls.Add(lblQuick);
+
+            _btnImportZip = CreateFlatButton("Import Game .zip ...", 116, 8, 188, 30, AccentNeutral);
+            _btnImportZip.Click += OnImportZipClick;
+            quickSetup.Controls.Add(_btnImportZip);
+
+            _btnImportFolder = CreateFlatButton("Import Game Folder ...", 312, 8, 188, 30, AccentNeutral);
+            _btnImportFolder.Click += OnImportFolderClick;
+            quickSetup.Controls.Add(_btnImportFolder);
+
+            _btnDownloadWrappers = CreateFlatButton("Download Wrappers", 508, 8, 190, 30, AccentNeutral);
+            _btnDownloadWrappers.Click += OnDownloadWrappersClick;
+            quickSetup.Controls.Add(_btnDownloadWrappers);
+
+            Controls.Add(quickSetup);
 
             // Performance, Graphics & Audio Panel
-            int panelTop = y + 8;
+            int panelTop = 442;
             Panel setupPanel = new Panel();
             setupPanel.Location = new Point(24, panelTop);
             setupPanel.Size = new Size(712, 260);
@@ -884,7 +1269,6 @@ namespace GTALondonLauncher
             lblSetupTitle.Location = new Point(16, 12);
             setupPanel.Controls.Add(lblSetupTitle);
 
-            // Left Column: DirectDraw Wrapper & Display Options
             Label lblWrap = new Label();
             lblWrap.UseMnemonic = false;
             lblWrap.Text = "DirectDraw Wrapper:";
@@ -949,7 +1333,6 @@ namespace GTALondonLauncher
             setupPanel.Controls.Add(_chkVsync);
             setupPanel.Controls.Add(_chkSingleCore);
 
-            // Language + cnc-ddraw Config
             Label lblLang = new Label();
             lblLang.UseMnemonic = false;
             lblLang.Text = "Language:";
@@ -970,7 +1353,7 @@ namespace GTALondonLauncher
             _cmbLanguage.SelectedIndexChanged += OnLanguageChanged;
             setupPanel.Controls.Add(_cmbLanguage);
 
-            _btnCncConfig = CreateFlatButton("cnc-ddraw Config", 214, 198, 136, 28, Color.FromArgb(46, 52, 64));
+            _btnCncConfig = CreateFlatButton("cnc-ddraw Config", 214, 198, 136, 28, AccentNeutral);
             _btnCncConfig.Click += OnOpenCncConfigClick;
             setupPanel.Controls.Add(_btnCncConfig);
 
@@ -1013,24 +1396,24 @@ namespace GTALondonLauncher
             btnMusicFolder.Click += OnOpenMusicFolderClick;
             setupPanel.Controls.Add(btnMusicFolder);
 
-            _btnAdminSetup = CreateFlatButton("Sync System Registry / DirectPlay (Admin)", 382, 182, 314, 28, Color.FromArgb(46, 52, 64));
+            _btnAdminSetup = CreateFlatButton("Sync System Registry / DirectPlay (Admin)", 382, 182, 314, 28, AccentNeutral);
             _btnAdminSetup.Click += OnAdminSetupClick;
             setupPanel.Controls.Add(_btnAdminSetup);
 
-            Button btnOpenFolder = CreateFlatButton("Open Game Folder", 382, 216, 152, 28, Color.FromArgb(46, 52, 64));
+            Button btnOpenFolder = CreateFlatButton("Open Game Folder", 382, 216, 152, 28, AccentNeutral);
             btnOpenFolder.Click += delegate(object s, EventArgs e)
             {
                 try { Process.Start("explorer.exe", _baseDir); } catch { }
             };
             setupPanel.Controls.Add(btnOpenFolder);
 
-            Button btnResetControls = CreateFlatButton("Reset Controls", 544, 216, 152, 28, Color.FromArgb(46, 52, 64));
+            Button btnResetControls = CreateFlatButton("Reset Controls", 544, 216, 152, 28, AccentNeutral);
             btnResetControls.Click += OnResetControlsClick;
             setupPanel.Controls.Add(btnResetControls);
 
             Controls.Add(setupPanel);
 
-            // Footer Tips & Status Bar
+            // Footer Tips, Status & Progress Bar
             Label lblTips = new Label();
             lblTips.UseMnemonic = false;
             lblTips.Text = "Hotkeys:   Alt+Enter = Windowed / Fullscreen   •   F8 = Frame Limiter   •   F11 = In-Game Resolution";
@@ -1042,14 +1425,35 @@ namespace GTALondonLauncher
 
             _lblFooterStatus = new Label();
             _lblFooterStatus.UseMnemonic = false;
-            _lblFooterStatus.Text = "Ready — cnc-ddraw GPU renderer active (conflicting Windows shims cleared).";
+            _lblFooterStatus.Text = "Ready.";
             _lblFooterStatus.Font = new Font("Segoe UI", 8.5F, FontStyle.Regular);
             _lblFooterStatus.ForeColor = TextMuted;
             _lblFooterStatus.AutoSize = true;
             _lblFooterStatus.Location = new Point(24, panelTop + 292);
             Controls.Add(_lblFooterStatus);
 
+            _progressBar = new ProgressBar();
+            _progressBar.Location = new Point(24, panelTop + 314);
+            _progressBar.Size = new Size(712, 10);
+            _progressBar.Style = ProgressBarStyle.Continuous;
+            _progressBar.Visible = false;
+            Controls.Add(_progressBar);
+
             _loadingUi = false;
+        }
+
+        private void RebuildGameCards()
+        {
+            _cardsHost.SuspendLayout();
+            _cardsHost.Controls.Clear();
+            int y = 0;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                Panel card = CreateGameCard(_entries[i], y);
+                _cardsHost.Controls.Add(card);
+                y += 66;
+            }
+            _cardsHost.ResumeLayout(true);
         }
 
         private Panel CreateGameCard(GameEntry entry, int top)
@@ -1058,7 +1462,7 @@ namespace GTALondonLauncher
             bool exists = File.Exists(exePath);
 
             Panel card = new Panel();
-            card.Location = new Point(24, top);
+            card.Location = new Point(0, top);
             card.Size = new Size(712, 58);
             card.BackColor = CardBg;
             card.Cursor = exists ? Cursors.Hand : Cursors.Default;
@@ -1101,6 +1505,10 @@ namespace GTALondonLauncher
                 {
                 }
             }
+            else
+            {
+                pb.Image = CreateLondonBadgeBitmap(48, "97", GoldAccent, Color.FromArgb(52, 58, 72), GoldAccent);
+            }
             card.Controls.Add(pb);
 
             Label lblName = new Label();
@@ -1115,9 +1523,9 @@ namespace GTALondonLauncher
 
             Label lblDesc = new Label();
             lblDesc.UseMnemonic = false;
-            lblDesc.Text = exists ? entry.Subtitle : ("Missing file: Data\\gtawin\\" + entry.ExeName);
+            lblDesc.Text = exists ? entry.Subtitle : ("Not imported yet — click 'Import Game .zip' or 'Import Game Folder' below");
             lblDesc.Font = new Font("Segoe UI", 8.75F, FontStyle.Regular);
-            lblDesc.ForeColor = exists ? TextMuted : StatusErr;
+            lblDesc.ForeColor = exists ? TextMuted : StatusWarn;
             lblDesc.AutoSize = true;
             lblDesc.Location = new Point(60, 32);
             lblDesc.BackColor = Color.Transparent;
@@ -1243,6 +1651,137 @@ namespace GTALondonLauncher
             return btn;
         }
 
+        private void SetBusy(bool busy, string statusText)
+        {
+            _busy = busy;
+            _btnImportZip.Enabled = !busy;
+            _btnImportFolder.Enabled = !busy;
+            _btnDownloadWrappers.Enabled = !busy;
+            _cardsHost.Enabled = !busy;
+            _progressBar.Visible = busy;
+            if (busy)
+            {
+                _progressBar.Minimum = 0;
+                _progressBar.Maximum = 100;
+                _progressBar.Value = 0;
+            }
+            if (!string.IsNullOrEmpty(statusText))
+            {
+                _lblFooterStatus.Text = statusText;
+                _lblFooterStatus.ForeColor = busy ? GoldAccent : StatusOk;
+            }
+        }
+
+        private void ReportProgressUi(int current, int total, string message)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<int, int, string>(ReportProgressUi), current, total, message);
+                return;
+            }
+            if (total > 0)
+            {
+                int pct = (int)Math.Min(100, Math.Max(0, (current * 100L) / total));
+                _progressBar.Value = pct;
+            }
+            _lblFooterStatus.Text = message;
+            _lblFooterStatus.ForeColor = GoldAccent;
+        }
+
+        private void OnImportZipClick(object sender, EventArgs e)
+        {
+            if (_busy) return;
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = "Select your GTA / GTA: London ZIP Archive";
+                ofd.Filter = "ZIP Archives (*.zip)|*.zip|All Files (*.*)|*.*";
+                ofd.CheckFileExists = true;
+                if (ofd.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+                string zipPath = ofd.FileName;
+                RunBackgroundTask(
+                    "Importing game files from ZIP...",
+                    delegate()
+                    {
+                        int count = GameImporter.ImportFromZip(zipPath, _baseDir, ReportProgressUi);
+                        return "Imported " + count + " game files into Data\\.";
+                    });
+            }
+        }
+
+        private void OnImportFolderClick(object sender, EventArgs e)
+        {
+            if (_busy) return;
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.Description = "Select your existing GTA / GTA: London game folder (containing Data\\, gtawin\\, or gta_uk.exe)";
+                fbd.ShowNewFolderButton = false;
+                if (fbd.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+                string srcFolder = fbd.SelectedPath;
+                RunBackgroundTask(
+                    "Copying game files from folder...",
+                    delegate()
+                    {
+                        int count = GameImporter.ImportFromFolder(srcFolder, _baseDir, ReportProgressUi);
+                        return "Imported " + count + " game files into Data\\.";
+                    });
+            }
+        }
+
+        private void OnDownloadWrappersClick(object sender, EventArgs e)
+        {
+            if (_busy) return;
+            RunBackgroundTask(
+                "Downloading cnc-ddraw, DDrawCompat & ogg-winmm from GitHub...",
+                delegate()
+                {
+                    GameImporter.DownloadAllWrappers(_baseDir, ReportProgressUi);
+                    return "Downloaded and configured cnc-ddraw, DDrawCompat & ogg-winmm.";
+                });
+        }
+
+        private void RunBackgroundTask(string startMsg, Func<string> work)
+        {
+            SetBusy(true, startMsg);
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                string resultMsg = null;
+                Exception error = null;
+                try
+                {
+                    resultMsg = work();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+
+                BeginInvoke(new MethodInvoker(delegate()
+                {
+                    SetBusy(false, null);
+                    if (error != null)
+                    {
+                        _lblFooterStatus.Text = "Setup error: " + error.Message;
+                        _lblFooterStatus.ForeColor = StatusErr;
+                        MessageBox.Show(error.Message, "GTA London Launcher — Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    else
+                    {
+                        RebuildGameCards();
+                        ApplyInitialSetup();
+                        RefreshStatuses();
+                        _lblFooterStatus.Text = resultMsg;
+                        _lblFooterStatus.ForeColor = StatusOk;
+                    }
+                }));
+            });
+        }
+
         private void ApplyInitialSetup()
         {
             try
@@ -1252,7 +1791,7 @@ namespace GTALondonLauncher
                 GameSetup.SyncMusicWrapper(_baseDir, _gtawinDir);
                 _config.Save(_iniPath);
                 _lblFooterStatus.Text = "Ready — " + wrapMsg + ".";
-                _lblFooterStatus.ForeColor = StatusOk;
+                _lblFooterStatus.ForeColor = GameSetup.AreGameFilesPresent(_gtawinDir) && GameSetup.AreWrappersInstalled(_baseDir) ? StatusOk : StatusWarn;
             }
             catch (Exception ex)
             {
@@ -1306,7 +1845,7 @@ namespace GTALondonLauncher
             string cfgExe = Path.Combine(_gtawinDir, "cnc-ddraw config.exe");
             if (!File.Exists(cfgExe))
             {
-                MessageBox.Show("cnc-ddraw config.exe not found in Data\\gtawin.", "GTA London Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("cnc-ddraw config.exe not found yet. Click 'Download Wrappers' first.", "GTA London Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             try
@@ -1408,6 +1947,15 @@ namespace GTALondonLauncher
 
         private void RefreshStatuses()
         {
+            bool gamesPresent = GameSetup.AreGameFilesPresent(_gtawinDir);
+            bool wrappersPresent = GameSetup.AreWrappersInstalled(_baseDir);
+
+            // Highlight whichever setup button is still needed!
+            _btnImportZip.BackColor = gamesPresent ? AccentNeutral : AccentAmber;
+            _btnImportFolder.BackColor = gamesPresent ? AccentNeutral : Color.FromArgb(42, 82, 148);
+            _btnDownloadWrappers.BackColor = wrappersPresent ? AccentNeutral : AccentAmber;
+            _btnDownloadWrappers.Text = wrappersPresent ? "Re-download Wrappers" : "Download Wrappers (Fix Lag)";
+
             bool cncActive = (_config.WrapperMode == 0);
             _cmbDisplay.Enabled = cncActive;
             _cmbRenderer.Enabled = cncActive;
@@ -1415,7 +1963,17 @@ namespace GTALondonLauncher
             _btnCncConfig.Enabled = cncActive && File.Exists(Path.Combine(_gtawinDir, "cnc-ddraw config.exe"));
 
             bool ddrawPresent = File.Exists(Path.Combine(_gtawinDir, "ddraw.dll"));
-            if (_config.WrapperMode == 0 && ddrawPresent)
+            if (!gamesPresent)
+            {
+                _lblWrapperStatus.Text = "[!] Step 1: Import your GTA .zip or game folder";
+                _lblWrapperStatus.ForeColor = StatusWarn;
+            }
+            else if (!wrappersPresent && _config.WrapperMode != 2)
+            {
+                _lblWrapperStatus.Text = "[!] Step 2: Click 'Download Wrappers' to fix lag";
+                _lblWrapperStatus.ForeColor = StatusWarn;
+            }
+            else if (_config.WrapperMode == 0 && ddrawPresent)
             {
                 _lblWrapperStatus.Text = "[OK] Graphics: cnc-ddraw GPU active (zero lag)";
                 _lblWrapperStatus.ForeColor = StatusOk;
@@ -1440,14 +1998,14 @@ namespace GTALondonLauncher
                     : "[OK] DirectPlay enabled • Registry auto-configured";
                 _lblDirectPlayStatus.ForeColor = StatusOk;
                 _btnAdminSetup.Text = sysReg ? "Re-sync System Registry (Admin)" : "Sync System Registry (Admin)";
-                _btnAdminSetup.BackColor = Color.FromArgb(46, 52, 64);
+                _btnAdminSetup.BackColor = AccentNeutral;
             }
             else
             {
                 _lblDirectPlayStatus.Text = "[!] DirectPlay not enabled yet (needed by GTA)";
                 _lblDirectPlayStatus.ForeColor = StatusWarn;
                 _btnAdminSetup.Text = "Enable DirectPlay & System Registry (Admin)";
-                _btnAdminSetup.BackColor = Color.FromArgb(182, 114, 24);
+                _btnAdminSetup.BackColor = AccentAmber;
             }
 
             int oggCount = GameSetup.SyncMusicWrapper(_baseDir, _gtawinDir);
@@ -1465,10 +2023,11 @@ namespace GTALondonLauncher
 
         private void LaunchEntry(GameEntry entry)
         {
+            if (_busy) return;
             string exePath = Path.Combine(_gtawinDir, entry.ExeName);
             if (!File.Exists(exePath))
             {
-                MessageBox.Show("Executable not found:\n" + exePath, "GTA London Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Executable not found:\n" + exePath + "\n\nUse 'Import Game .zip' or 'Import Game Folder' first.", "GTA London Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1561,6 +2120,8 @@ namespace GTALondonLauncher
             bool adminSetup = false;
             int langOverride = -1;
             string reportPath = null;
+            string testImportZip = null;
+            string testOutDir = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -1587,6 +2148,33 @@ namespace GTALondonLauncher
                     reportPath = args[i + 1];
                     i++;
                 }
+                else if (string.Equals(a, "--test-import-zip", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    testImportZip = args[i + 1];
+                    i++;
+                }
+                else if (string.Equals(a, "--out-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    testOutDir = args[i + 1];
+                    i++;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(testImportZip) && !string.IsNullOrEmpty(testOutDir))
+            {
+                int count = GameImporter.ImportFromZip(testImportZip, testOutDir, null);
+                if (!string.IsNullOrEmpty(reportPath))
+                {
+                    string checkGtawin = Path.Combine(testOutDir, "Data", "gtawin");
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("ImportedCount=" + count);
+                    sb.AppendLine("London1969=" + File.Exists(Path.Combine(checkGtawin, "gta_uk.exe")));
+                    sb.AppendLine("London1961=" + File.Exists(Path.Combine(checkGtawin, "GTA_61.exe")));
+                    sb.AppendLine("Gta1997=" + File.Exists(Path.Combine(checkGtawin, "gtawin.exe")));
+                    sb.AppendLine("Settings=" + File.Exists(Path.Combine(checkGtawin, "SETTINGS.EXE")));
+                    File.WriteAllText(reportPath, sb.ToString(), Encoding.UTF8);
+                }
+                return 0;
             }
 
             if (adminSetup)
@@ -1613,12 +2201,10 @@ namespace GTALondonLauncher
                     StringBuilder sb = new StringBuilder();
                     sb.AppendLine("BaseDir=" + baseDir);
                     sb.AppendLine("WrapperStatus=" + wrapStatus);
-                    sb.AppendLine("DdrawDllExists=" + File.Exists(Path.Combine(gtawinDir, "ddraw.dll")));
-                    sb.AppendLine("DdrawIniExists=" + File.Exists(Path.Combine(gtawinDir, "ddraw.ini")));
-                    sb.AppendLine("SingleCoreAffinity=" + cfg.SingleCoreAffinity);
+                    sb.AppendLine("GamesPresent=" + GameSetup.AreGameFilesPresent(gtawinDir));
+                    sb.AppendLine("WrappersPresent=" + GameSetup.AreWrappersInstalled(baseDir));
                     sb.AppendLine("DirectPlayEnabled=" + GameSetup.IsDirectPlayEnabled());
                     sb.AppendLine("MusicOggCount=" + oggTracks);
-                    sb.AppendLine("WinmmProxyActive=" + File.Exists(Path.Combine(gtawinDir, "winmm.dll")));
                     File.WriteAllText(reportPath, sb.ToString(), Encoding.UTF8);
                 }
                 return 0;
